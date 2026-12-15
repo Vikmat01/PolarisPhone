@@ -555,6 +555,12 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(status, color = c.dim, fontSize = 14.sp)
                 Spacer(Modifier.height(12.dp))
+                if (android.os.Build.VERSION.SDK_INT >= 37) {
+                    GlassButton(backdrop, "Обновить статус", Modifier.fillMaxWidth()) {
+                        status = CallNotify.diagnostics(ctx)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
                 GlassButton(backdrop, "Настройки уведомлений", Modifier.fillMaxWidth()) {
                     showSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))

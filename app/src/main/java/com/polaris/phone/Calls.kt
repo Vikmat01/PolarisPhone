@@ -264,10 +264,52 @@ object CallNotify {
     fun fullScreenAllowed(nm: NotificationManager) =
         Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent()
 
+    // Only the latest technical result is stored. Never persist call details.
+    private fun report(ctx: Context) =
+        ctx.getSharedPreferences("live_updates", Context.MODE_PRIVATE)
+
+    private fun saveResult(ctx: Context, result: String) {
+        report(ctx).edit().putString("last", result).apply()
+    }
+
+    private val checks = android.os.Handler(android.os.Looper.getMainLooper())
+
+    @android.annotation.TargetApi(37)
+    private fun inspectPosted(ctx: Context, nm: NotificationManager, call: Call, sent: Notification) {
+        val app = ctx.applicationContext
+        val request = when {
+            !sent.isRequestPromotedOngoing -> "Запрос не отправлен"
+            sent.hasPromotableCharacteristics() -> "Запрос отправлен, формат подходит"
+            else -> "Запрос отправлен, формат не прошёл проверку Android"
+        }
+        saveResult(app, "$request. Проверка не завершена")
+        // notify() returns before Android assigns the promotion flag. Recheck
+        // after the user has had time to leave the call screen.
+        for (delay in listOf(1500L, 8000L)) {
+            checks.postDelayed({
+                if (CallManager.primary !== call || CallManager.states[call] != Call.STATE_ACTIVE) {
+                    return@postDelayed
+                }
+                val result = runCatching {
+                    val posted = nm.activeNotifications.firstOrNull {
+                        it.id == ID && it.tag == null && it.notification.channelId == CHANNEL_ONGOING
+                    }?.notification
+                    when {
+                        posted == null -> "Уведомление не найдено"
+                        posted.flags and Notification.FLAG_PROMOTED_ONGOING != 0 ->
+                            "Android подтвердил Live Updates"
+                        else -> "Android оставил обычное уведомление"
+                    }
+                }.getOrElse { "Не удалось прочитать статус уведомления" }
+                saveResult(app, "$request. $result")
+            }, delay)
+        }
+    }
+
     fun diagnostics(ctx: Context): String {
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return "Служба уведомлений недоступна"
         val importance = nm.getNotificationChannel(CHANNEL_INCOMING)?.importance ?: 0
-        return listOf(
+        return listOfNotNull(
             if (nm.areNotificationsEnabled()) "Уведомления включены" else "Уведомления отключены",
             if (importance >= NotificationManager.IMPORTANCE_HIGH) "Входящие вызовы с оповещением"
             else "Проверьте важность канала «Входящие вызовы»",
@@ -276,7 +318,11 @@ object CallNotify {
                 Build.VERSION.SDK_INT < 37 -> "Эксперимент Live Updates доступен с Android 17"
                 nm.canPostPromotedNotifications() -> "Live Updates разрешены. Показ капсулы зависит от системы."
                 else -> "Live Updates недоступны или отключены"
-            }
+            },
+            if (Build.VERSION.SDK_INT >= 37) {
+                val last = report(ctx).getString("last", "Пока нет данных")
+                "Последний разговор\n$last"
+            } else null
         ).joinToString("\n")
     }
 
@@ -321,32 +367,35 @@ object CallNotify {
                 call.details.connectTimeMillis.takeIf { it > 0 }?.let {
                     b.setWhen(it).setUsesChronometer(true).setShowWhen(true)
                 }
-                // Telecom binds InCallService. Older Android versions can reject
-                // ongoing CallStyle outside a foreground service.
-                if (enhanced && active && Build.VERSION.SDK_INT >= 37) {
-                    b.setStyle(Notification.CallStyle.forOngoingCall(person, hangup))
-                    if (nm.canPostPromotedNotifications()) b.setRequestPromotedOngoing(true)
-                } else {
-                    b.addAction(Notification.Action.Builder(null, "Завершить", hangup).build())
+                b.addAction(Notification.Action.Builder(null, "Завершить", hangup).build())
+                // Use the standard template with a system chronometer. Do not
+                // override the compact timer with a static short text.
+                if (enhanced && active && Build.VERSION.SDK_INT >= 37 && nm.canPostPromotedNotifications()) {
+                    b.setRequestPromotedOngoing(true)
                 }
             }
             return b.build()
         }
 
-        try {
-            val notification = build(true)
-            nm.notify(ID, notification)
-            if (active && Build.VERSION.SDK_INT >= 37) {
-                Log.d("PolarisCall", "Live Updates eligible=" + notification.hasPromotableCharacteristics())
-            }
+        checks.removeCallbacksAndMessages(null)
+        val sent = try {
+            build(true).also { nm.notify(ID, it) }
         } catch (e: RuntimeException) {
             Log.w("PolarisCall", "Retrying with standard call notification", e)
-            runCatching { nm.notify(ID, build(false)) }
-                .onFailure { Log.e("PolarisCall", "Call notification failed", it) }
+            runCatching { build(false).also { nm.notify(ID, it) } }.getOrElse {
+                Log.e("PolarisCall", "Call notification failed", it)
+                if (active) saveResult(ctx, "Ошибка публикации уведомления")
+                return
+            }
+        }
+        if (active && Build.VERSION.SDK_INT >= 37) {
+            runCatching { inspectPosted(ctx, nm, call, sent) }
+                .onFailure { Log.w("PolarisCall", "Live Updates check failed", it) }
         }
     }
 
     fun cancel(ctx: Context) {
+        checks.removeCallbacksAndMessages(null)
         ctx.getSystemService(NotificationManager::class.java)?.cancel(ID)
     }
 }
