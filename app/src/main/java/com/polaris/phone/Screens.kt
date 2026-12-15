@@ -62,6 +62,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -530,6 +535,36 @@ fun SettingsScreen(
                 Spacer(Modifier.height(12.dp))
                 GlassButton(backdrop, if (confirmClear) "Точно очистить? Нажмите ещё раз" else "Очистить журнал", Modifier.fillMaxWidth()) {
                     if (confirmClear) { onClearLog(); confirmClear = false } else confirmClear = true
+                }
+            }
+
+            val ctx = LocalContext.current
+            var status by remember { mutableStateOf(CallNotify.diagnostics(ctx)) }
+            val permissions = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                status = CallNotify.diagnostics(ctx)
+            }
+            fun showSettings(intent: Intent) {
+                runCatching { permissions.launch(intent) }.onFailure {
+                    runCatching {
+                        permissions.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName)))
+                    }.onFailure { status = "Откройте настройки приложения вручную" }
+                }
+            }
+            Column(Modifier.fillMaxWidth().themedGlass(backdrop, Card).padding(18.dp)) {
+                Text("Уведомления о звонках", color = c.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Text(status, color = c.dim, fontSize = 14.sp)
+                Spacer(Modifier.height(12.dp))
+                GlassButton(backdrop, "Настройки уведомлений", Modifier.fillMaxWidth()) {
+                    showSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 34) {
+                    Spacer(Modifier.height(8.dp))
+                    GlassButton(backdrop, "Полноэкранный показ", Modifier.fillMaxWidth()) {
+                        showSettings(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                            Uri.parse("package:" + ctx.packageName)))
+                    }
                 }
             }
 

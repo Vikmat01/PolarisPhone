@@ -3,6 +3,7 @@
 package com.polaris.phone
 
 import android.app.Notification
+import android.util.Log
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -42,6 +43,7 @@ object CallManager {
         }
         override fun onDetailsChanged(call: Call, details: Call.Details) {
             states[call] = stateOf(call)
+            if (details.state == Call.STATE_ACTIVE) service?.let { CallNotify.update(it) }
         }
     }
 
@@ -201,6 +203,7 @@ class PolarisInCallService : InCallService() {
         val incoming = call.details.state == Call.STATE_RINGING
         if (!incoming || AppVisibility.foreground || deviceIdle(this)) {
             runCatching { startActivity(CallActivity.intent(this)) }
+                .onFailure { Log.w("PolarisCall", "Cannot open call screen", it) }
         }
     }
 
@@ -258,8 +261,30 @@ object CallNotify {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
     )
 
+    fun fullScreenAllowed(nm: NotificationManager) =
+        Build.VERSION.SDK_INT < 34 || nm.canUseFullScreenIntent()
+
+    fun diagnostics(ctx: Context): String {
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return "Служба уведомлений недоступна"
+        val importance = nm.getNotificationChannel(CHANNEL_INCOMING)?.importance ?: 0
+        return listOf(
+            if (nm.areNotificationsEnabled()) "Уведомления включены" else "Уведомления отключены",
+            if (importance >= NotificationManager.IMPORTANCE_HIGH) "Входящие вызовы с оповещением"
+            else "Проверьте важность канала «Входящие вызовы»",
+            if (fullScreenAllowed(nm)) "Полноэкранный показ разрешён" else "Полноэкранный показ запрещён",
+            when {
+                Build.VERSION.SDK_INT < 37 -> "Эксперимент Live Updates доступен с Android 17"
+                nm.canPostPromotedNotifications() -> "Live Updates разрешены. Показ капсулы зависит от системы."
+                else -> "Live Updates недоступны или отключены"
+            }
+        ).joinToString("\n")
+    }
+
     fun update(ctx: Context) {
         val call = CallManager.primary ?: return cancel(ctx)
+        val state = CallManager.states[call]
+        if (state == Call.STATE_DISCONNECTED) return cancel(ctx)
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
         ensureChannels(ctx)
         val number = CallManager.number(call)
         val who = PhoneData.name(ctx, number) ?: number.ifBlank { "Скрытый номер" }
@@ -267,30 +292,58 @@ object CallNotify {
         val open = PendingIntent.getActivity(
             ctx, 0, CallActivity.intent(ctx), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val ringing = CallManager.states[call] == Call.STATE_RINGING
-        val b = Notification.Builder(ctx, if (ringing) CHANNEL_INCOMING else CHANNEL_ONGOING)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentIntent(open)
-            .setOngoing(true)
-            .setCategory(Notification.CATEGORY_CALL)
-            .setVisibility(Notification.VISIBILITY_PUBLIC)
-        if (ringing) {
-            b.setFullScreenIntent(open, true)
-                .setStyle(
-                    Notification.CallStyle.forIncomingCall(
-                        person, action(ctx, CallActionReceiver.DECLINE, 1), action(ctx, CallActionReceiver.ANSWER, 2)
-                    )
-                )
-        } else {
-            // CallStyle for ongoing calls needs a foreground service, so use a plain notification + action
-            b.setContentTitle(who)
-                .setContentText(if (CallManager.states[call] == Call.STATE_HOLDING) "На удержании" else "Текущий вызов")
-                .addAction(
-                    Notification.Action.Builder(null, "Завершить", action(ctx, CallActionReceiver.HANGUP, 3)).build()
-                )
-            call.details.connectTimeMillis.takeIf { it > 0 }?.let { b.setWhen(it).setUsesChronometer(true).setShowWhen(true) }
+        val ringing = state == Call.STATE_RINGING
+        val active = state == Call.STATE_ACTIVE
+        val hangup = action(ctx, CallActionReceiver.HANGUP, 3)
+        val answer = action(ctx, CallActionReceiver.ANSWER, 2)
+        val decline = action(ctx, CallActionReceiver.DECLINE, 1)
+
+        fun build(enhanced: Boolean): Notification {
+            val b = Notification.Builder(ctx, if (ringing) CHANNEL_INCOMING else CHANNEL_ONGOING)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentIntent(open)
+                .setContentTitle(who)
+                .setOngoing(true)
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+            if (ringing) {
+                b.setContentText("Входящий вызов")
+                if (enhanced) {
+                    if (fullScreenAllowed(nm)) b.setFullScreenIntent(open, true)
+                    b.setStyle(Notification.CallStyle.forIncomingCall(person, decline, answer))
+                } else {
+                    b.addAction(Notification.Action.Builder(null, "Отклонить", decline).build())
+                    b.addAction(Notification.Action.Builder(null, "Ответить", answer).build())
+                }
+            } else {
+                b.setOnlyAlertOnce(true)
+                    .setContentText(if (state == Call.STATE_HOLDING) "На удержании" else "Текущий вызов")
+                call.details.connectTimeMillis.takeIf { it > 0 }?.let {
+                    b.setWhen(it).setUsesChronometer(true).setShowWhen(true)
+                }
+                // Telecom binds InCallService. Older Android versions can reject
+                // ongoing CallStyle outside a foreground service.
+                if (enhanced && active && Build.VERSION.SDK_INT >= 37) {
+                    b.setStyle(Notification.CallStyle.forOngoingCall(person, hangup))
+                    if (nm.canPostPromotedNotifications()) b.setRequestPromotedOngoing(true)
+                } else {
+                    b.addAction(Notification.Action.Builder(null, "Завершить", hangup).build())
+                }
+            }
+            return b.build()
         }
-        runCatching { ctx.getSystemService(NotificationManager::class.java)?.notify(ID, b.build()) }
+
+        try {
+            val notification = build(true)
+            nm.notify(ID, notification)
+            if (active && Build.VERSION.SDK_INT >= 37) {
+                Log.d("PolarisCall", "Live Updates eligible=" + notification.hasPromotableCharacteristics())
+            }
+        } catch (e: RuntimeException) {
+            Log.w("PolarisCall", "Retrying with standard call notification", e)
+            runCatching { nm.notify(ID, build(false)) }
+                .onFailure { Log.e("PolarisCall", "Call notification failed", it) }
+        }
     }
 
     fun cancel(ctx: Context) {
